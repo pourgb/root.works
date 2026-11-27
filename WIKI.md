@@ -1,6 +1,6 @@
 # ROOT.WORKS — Game Wiki & Engineering Manual
 
-> **Version**: Current | **Authors**: ROOT.WORKS Engineering Team
+> **Version**: Current | **Authors**: ROOT.WORKS Engineering Team!!! (pou[2%] and honorably the g-company[98%] 
 >
 > This is the official systems engineering manual for ROOT.WORKS. It covers every major system in the game — from early hand-crafting through quantum antimatter synthesis — with detailed graphs, progression charts, and operational guides.
 
