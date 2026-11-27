@@ -2,6 +2,7 @@ use wasm_bindgen::prelude::*;
 use js_sys::Math;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, HashMap};
+use std::fmt::Write;
 
 const WORLD_SIZE: usize = 1500;
 const MAP_LEN: usize = WORLD_SIZE * WORLD_SIZE;
@@ -65,8 +66,19 @@ pub struct RustMachine {
 pub struct RustWorld {
     pub world_map: Vec<u16>, moisture_map: Vec<u8>, crop_progress: Vec<u8>,
     pub wire_map: Vec<u8>, hyper_wire_map: Vec<u8>, quartz_map: Vec<u8>,
-    pub iron_map: Vec<u8>, copper_map: Vec<u8>, brass_map: Vec<u8>, gas_map: Vec<u8>, acid_map: Vec<u8>, steel_map: Vec<u8>,
-    pub silver_map: Vec<u8>, insulated_map: Vec<u8>, sicu_map: Vec<u8>, plasmatic_map: Vec<u8>,
+    #[allow(dead_code)]
+    pub iron_map: Vec<u8>,
+    #[allow(dead_code)]
+    copper_map: Vec<u8>,
+    #[allow(dead_code)]
+    brass_map: Vec<u8>,
+    #[allow(dead_code)]
+    gas_map: Vec<u8>,
+    #[allow(dead_code)]
+    acid_map: Vec<u8>,
+    #[allow(dead_code)]
+    steel_map: Vec<u8>,
+    pub silver_map: Vec<u8>, pub insulated_map: Vec<u8>, pub sicu_map: Vec<u8>, pub plasmatic_map: Vec<u8>,
     pub analog_map: Vec<u8>,
     pub machines: Vec<Option<RustMachine>>,
     pub belt_items: Vec<BeltItem>, routes: Vec<Route>,
@@ -79,6 +91,8 @@ pub struct RustWorld {
     pub combat_hits_buffer: Vec<f32>,
     pub dead_monsters: Vec<u8>,
     // Scratch buffers to avoid per-loop Vec allocations in grid rebuilds
+    pub scratch_visited: Vec<u32>,
+    pub visit_ticket: u32,
     pub scratch_queue: Vec<usize>,
     pub scratch_generators: Vec<usize>,
     pub scratch_consumers: Vec<usize>,
@@ -105,6 +119,8 @@ impl RustWorld {
             combat_render_buffer: Vec::new(),
             combat_hits_buffer: Vec::new(),
             dead_monsters: Vec::new(),
+            scratch_visited: vec![0; MAP_LEN],
+            visit_ticket: 1,
             scratch_queue: Vec::new(),
             scratch_generators: Vec::new(),
             scratch_consumers: Vec::new(),
@@ -114,46 +130,59 @@ impl RustWorld {
             scratch_grid_machines: Vec::new(),
         }
     }
+
+    /// Returns a fresh non-zero generation ticket for `scratch_visited`, avoiding 2.25 MB allocations.
+    pub fn next_visit_ticket(&mut self) -> u32 {
+        if self.visit_ticket == u32::MAX {
+            self.scratch_visited.fill(0);
+            self.visit_ticket = 1;
+        } else {
+            self.visit_ticket += 1;
+        }
+        self.visit_ticket
+    }
+
+    #[inline]
+    pub fn machine(&self, id: usize) -> Option<&RustMachine> {
+        self.machines.get(id).and_then(|opt| opt.as_ref())
+    }
+
+    #[inline]
+    pub fn machine_mut(&mut self, id: usize) -> Option<&mut RustMachine> {
+        self.machines.get_mut(id).and_then(|opt| opt.as_mut())
+    }
 }
 
 #[wasm_bindgen]
 pub struct GameState {
     worlds: Vec<RustWorld>,
     active_world_idx: usize,
-    tick_counter: u32,
-    machine_timer: f32,
+}
+
+#[inline]
+fn add_slot(buf: &mut Vec<(u16, u32)>, item_id: u16, amt: u32) {
+    if let Some(slot) = buf.iter_mut().find(|s| s.0 == item_id) {
+        slot.1 += amt;
+    } else {
+        buf.push((item_id, amt));
+    }
+}
+
+#[inline]
+fn sub_slot(buf: &mut Vec<(u16, u32)>, item_id: u16, amt: u32) {
+    if let Some(slot) = buf.iter_mut().find(|s| s.0 == item_id) {
+        slot.1 = slot.1.saturating_sub(amt);
+    }
 }
 
 impl RustMachine {
     pub fn get_inv(&self, item_id: u16) -> u32 {
         self.inv.iter().find(|s| s.0 == item_id).map(|s| s.1).unwrap_or(0)
     }
-    pub fn add_inv(&mut self, item_id: u16, amt: u32) {
-        if let Some(slot) = self.inv.iter_mut().find(|s| s.0 == item_id) {
-            slot.1 += amt;
-        } else {
-            self.inv.push((item_id, amt));
-        }
-    }
-    pub fn sub_inv(&mut self, item_id: u16, amt: u32) {
-        if let Some(slot) = self.inv.iter_mut().find(|s| s.0 == item_id) {
-            slot.1 = slot.1.saturating_sub(amt);
-        }
-    }
-    pub fn add_out(&mut self, item_id: u16, amt: u32) {
-        if let Some(slot) = self.out_buffer.iter_mut().find(|s| s.0 == item_id) {
-            slot.1 += amt;
-        } else {
-            self.out_buffer.push((item_id, amt));
-        }
-    }
-    pub fn add_out2(&mut self, item_id: u16, amt: u32) {
-        if let Some(slot) = self.out2_buffer.iter_mut().find(|s| s.0 == item_id) {
-            slot.1 += amt;
-        } else {
-            self.out2_buffer.push((item_id, amt));
-        }
-    }
+    pub fn add_inv(&mut self, item_id: u16, amt: u32) { add_slot(&mut self.inv, item_id, amt); }
+    pub fn sub_inv(&mut self, item_id: u16, amt: u32) { sub_slot(&mut self.inv, item_id, amt); }
+    pub fn add_out(&mut self, item_id: u16, amt: u32) { add_slot(&mut self.out_buffer, item_id, amt); }
+    pub fn add_out2(&mut self, item_id: u16, amt: u32) { add_slot(&mut self.out2_buffer, item_id, amt); }
 }
 
 #[wasm_bindgen]
@@ -163,8 +192,6 @@ impl GameState {
         GameState {
             worlds: vec![RustWorld::new()],
             active_world_idx: 0,
-            tick_counter: 0,
-            machine_timer: 0.0,
         }
     }
 
@@ -204,12 +231,12 @@ impl GameState {
     pub fn get_dead_monsters_ptr(&self) -> *const u8 { self.active().dead_monsters.as_ptr() }
     pub fn get_dead_monsters_len(&self) -> usize { self.active().dead_monsters.len() }
     pub fn clear_combat_events(&mut self) { 
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         aw.combat_hits_buffer.clear(); aw.dead_monsters.clear(); 
     }
 
     pub fn pickup_belt_item(&mut self, x: f32, y: f32) -> u32 {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         let px = x.floor() as u16;
         let py = y.floor() as u16;
         for i in 0..aw.belt_items.len() {
@@ -233,7 +260,7 @@ impl GameState {
     }
 
     pub fn rebuild_monster_paths(&mut self, px: f32, py: f32) {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         aw.monster_flow_field.fill(u16::MAX);
         let px = px as usize;
         let py = py as usize;
@@ -264,7 +291,7 @@ impl GameState {
     }
 
     pub fn process_crop_ticks(&mut self, iterations: usize) {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         for _ in 0..iterations {
             let tx = (Math::random() * (WORLD_SIZE as f64 - 2.0)) as usize + 1;
             let ty = (Math::random() * (WORLD_SIZE as f64 - 2.0)) as usize + 1;
@@ -280,14 +307,14 @@ impl GameState {
     }
 
     pub fn remove_machine(&mut self, id: usize) {
-        let mut aw = self.active_mut();
-        if let Some(pos) = aw.machines.iter().flatten().position(|m| m.active_id == id) {
-            aw.machines.remove(pos);
+        let aw = self.active_mut();
+        if let Some(slot) = aw.machines.get_mut(id) {
+            *slot = None;
         }
     }
 
     pub fn clear_machines(&mut self) {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         aw.machines.clear();
         aw.machine_output_requests.clear();
     }
@@ -298,7 +325,6 @@ impl GameState {
         process_time: f32, is_electric: bool, is_burner: bool, energy_fuel: u16, energy_usage: f32, max_energy: f32,
         flat_recipes: &[f32], flat_ports: &[u16], flat_out2: &[u16]
     ) {
-        self.remove_machine(id);
         let mut recipes = Vec::new(); let mut ptr = 0;
         while ptr < flat_recipes.len() {
             let in_len = flat_recipes[ptr] as usize; ptr += 1;
@@ -318,29 +344,33 @@ impl GameState {
         for i in (0..flat_ports.len()).step_by(2) { out_ports.push((flat_ports[i], flat_ports[i+1])); }
         let mut out2_ports = Vec::new();
         for i in (0..flat_out2.len()).step_by(2) { out2_ports.push((flat_out2[i], flat_out2[i+1])); }
-        
-        self.active_mut().machines.push(Some(RustMachine { active_id: id, x, y, process_time, is_electric, is_burner, energy_fuel, energy_usage, max_energy, timer: 0.0, energy: 0.0, inv: Vec::new(), out_buffer: Vec::new(), out2_buffer: Vec::new(), recipes, out_ports, out2_ports }));
+
+        let aw = self.active_mut();
+        if id >= aw.machines.len() {
+            aw.machines.resize_with(id + 1, || None);
+        }
+        aw.machines[id] = Some(RustMachine { active_id: id, x, y, process_time, is_electric, is_burner, energy_fuel, energy_usage, max_energy, timer: 0.0, energy: 0.0, inv: Vec::new(), out_buffer: Vec::new(), out2_buffer: Vec::new(), recipes, out_ports, out2_ports });
     }
 
     pub fn set_machine_energy(&mut self, id: usize, energy: f32) {
-        if let Some(m) = self.active_mut().machines.iter_mut().flatten().find(|m| m.active_id == id) { m.energy = energy; }
+        if let Some(m) = self.active_mut().machine_mut(id) { m.energy = energy; }
     }
 
     pub fn update_machine_performance(&mut self, id: usize, process_time: f32, energy_usage: f32) {
-        if let Some(m) = self.active_mut().machines.iter_mut().flatten().find(|m| m.active_id == id) {
+        if let Some(m) = self.active_mut().machine_mut(id) {
             m.process_time = process_time;
             m.energy_usage = energy_usage;
         }
     }
     
     pub fn overwrite_machine_inv(&mut self, id: usize, flat_inv: &[u32]) {
-        if let Some(m) = self.active_mut().machines.iter_mut().flatten().find(|m| m.active_id == id) {
+        if let Some(m) = self.active_mut().machine_mut(id) {
             m.inv.clear();
             for i in (0..flat_inv.len()).step_by(2) { m.inv.push((flat_inv[i] as u16, flat_inv[i+1])); }
         }
     }
     pub fn overwrite_machine_out(&mut self, id: usize, flat_out: &[u32], is_out2: bool) {
-        if let Some(m) = self.active_mut().machines.iter_mut().flatten().find(|m| m.active_id == id) {
+        if let Some(m) = self.active_mut().machine_mut(id) {
             let target = if is_out2 { &mut m.out2_buffer } else { &mut m.out_buffer };
             target.clear();
             for i in (0..flat_out.len()).step_by(2) { target.push((flat_out[i] as u16, flat_out[i+1])); }
@@ -348,11 +378,11 @@ impl GameState {
     }
 
     pub fn insert_machine_item(&mut self, id: usize, item_id: u16, amt: u32) {
-        if let Some(m) = self.active_mut().machines.iter_mut().flatten().find(|m| m.active_id == id) { m.add_inv(item_id, amt); }
+        if let Some(m) = self.active_mut().machine_mut(id) { m.add_inv(item_id, amt); }
     }
 
     pub fn get_machine_inv_flat(&self, id: usize) -> Vec<u32> {
-        self.active().machines.iter().flatten().find(|m| m.active_id == id).map(|m| {
+        self.active().machine(id).map(|m| {
             let mut f = Vec::with_capacity(m.inv.len() * 2);
             for &(i, a) in &m.inv { if a > 0 { f.push(i as u32); f.push(a); }}
             f
@@ -360,7 +390,7 @@ impl GameState {
     }
 
     pub fn get_machine_out_flat(&self, id: usize, is_out2: bool) -> Vec<u32> {
-        self.active().machines.iter().flatten().find(|m| m.active_id == id).map(|m| {
+        self.active().machine(id).map(|m| {
             let t = if is_out2 { &m.out2_buffer } else { &m.out_buffer };
             let mut f = Vec::with_capacity(t.len() * 2);
             for &(i, a) in t { if a > 0 { f.push(i as u32); f.push(a); }}
@@ -368,19 +398,19 @@ impl GameState {
         }).unwrap_or_default()
     }
 
-    pub fn get_machine_energy(&self, id: usize) -> f32 { self.active().machines.iter().flatten().find(|m| m.active_id == id).map(|m| m.energy).unwrap_or(0.0) }
+    pub fn get_machine_energy(&self, id: usize) -> f32 { self.active().machine(id).map(|m| m.energy).unwrap_or(0.0) }
 
     /// Returns the normalised processing progress in [0.0, 1.0].
     /// Uses the WASM-authoritative timer so JS never needs a shadow copy.
     pub fn get_machine_timer(&self, id: usize) -> f32 {
-        self.active().machines.iter().flatten().find(|m| m.active_id == id).map(|m| {
+        self.active().machine(id).map(|m| {
             if m.process_time <= 0.0 { return 0.0; }
             (m.timer / m.process_time).clamp(0.0, 1.0)
         }).unwrap_or(0.0)
     }
 
     pub fn is_machine_working(&self, id: usize) -> bool {
-        self.active().machines.iter().flatten().find(|m| m.active_id == id).map(|m| {
+        self.active().machine(id).map(|m| {
             if m.process_time <= 0.0 { return false; }
             let mut has_power = true;
             if m.is_electric {
@@ -390,22 +420,14 @@ impl GameState {
             }
             if !has_power { return false; }
             
-            let mut can_craft = false;
-            for r in &m.recipes {
-                let mut recipe_ok = true;
-                for &(req_item, req_amt) in &r.in_items {
-                    if m.get_inv(req_item) < req_amt { recipe_ok = false; break; }
-                }
-                if recipe_ok { can_craft = true; break; }
-            }
-            can_craft
+            m.recipes.iter().any(|r| r.in_items.iter().all(|&(req_item, req_amt)| m.get_inv(req_item) >= req_amt))
         }).unwrap_or(false)
     }
     
     pub fn dedupe_machine_out(&mut self, id: usize, item_id: u16, amt: u32, is_out2: bool) {
-        if let Some(m) = self.active_mut().machines.iter_mut().flatten().find(|m| m.active_id == id) {
-            if is_out2 { if let Some(s) = m.out2_buffer.iter_mut().find(|s| s.0 == item_id) { s.1 = s.1.saturating_sub(amt); } } 
-            else { if let Some(s) = m.out_buffer.iter_mut().find(|s| s.0 == item_id) { s.1 = s.1.saturating_sub(amt); } }
+        if let Some(m) = self.active_mut().machine_mut(id) {
+            if is_out2 { sub_slot(&mut m.out2_buffer, item_id, amt); }
+            else { sub_slot(&mut m.out_buffer, item_id, amt); }
         }
     }
 
@@ -413,56 +435,47 @@ impl GameState {
     pub fn get_machine_output_requests_len(&self) -> usize { self.active().machine_output_requests.len() }
 
     pub fn tick_machines(&mut self, dt: f32) {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         aw.machine_output_requests.clear();
         for m_opt in aw.machines.iter_mut() {
             if let Some(m) = m_opt {
-                let mut has_power = true;
-                if m.is_electric {
-                    if m.energy < m.energy_usage { has_power = false; }
+                let has_power = if m.is_electric {
+                    m.energy >= m.energy_usage
                 } else if m.is_burner {
-                    if m.get_inv(m.energy_fuel) < m.energy_usage as u32 { has_power = false; }
-                }
+                    m.get_inv(m.energy_fuel) >= m.energy_usage as u32
+                } else {
+                    true
+                };
 
-                let mut can_craft = false;
-                for r in &m.recipes {
-                    let mut recipe_ok = true;
-                    for &(req_item, req_amt) in &r.in_items {
-                        if m.get_inv(req_item) < req_amt { recipe_ok = false; break; }
-                    }
-                    if recipe_ok { can_craft = true; break; }
-                }
+                let valid_idx = m.recipes.iter().position(|r| {
+                    r.in_items.iter().all(|&(req_item, req_amt)| {
+                        m.inv.iter().find(|s| s.0 == req_item).map(|s| s.1).unwrap_or(0) >= req_amt
+                    })
+                });
 
-                if can_craft && has_power {
+                if valid_idx.is_some() && has_power {
                     m.timer += dt;
-                } else if !can_craft {
+                } else if valid_idx.is_none() {
                     m.timer = 0.0;
                 }
 
                 if has_power && m.timer >= m.process_time {
-                    let mut valid_idx = None;
-                    for (r_idx, r) in m.recipes.iter().enumerate() {
-                        let mut recipe_ok = true;
-                        for &(req_item, req_amt) in &r.in_items {
-                            if m.get_inv(req_item) < req_amt { recipe_ok = false; break; }
-                        }
-                        if recipe_ok { valid_idx = Some(r_idx); break; }
-                    }
                     if let Some(r_idx) = valid_idx {
                         m.timer = 0.0;
                         if m.is_electric { m.energy -= m.energy_usage; }
                         else if m.is_burner {
                             let fuel = m.energy_fuel;
                             let usage = m.energy_usage as u32;
-                            m.sub_inv(fuel, usage);
+                            sub_slot(&mut m.inv, fuel, usage);
                         }
 
-                        let r = m.recipes[r_idx].clone();
-                        for &(req_item, req_amt) in &r.in_items { m.sub_inv(req_item, req_amt); }
-                        for &(out_item, out_amt) in &r.out_items { m.add_out(out_item, out_amt); }
-                        for &(out_item, out_amt) in &r.out2_items { m.add_out2(out_item, out_amt); }
+                        // Split borrows so we consume/produce without cloning FastRecipe Vecs
+                        let r = &m.recipes[r_idx];
+                        for &(req_item, req_amt) in &r.in_items { sub_slot(&mut m.inv, req_item, req_amt); }
+                        for &(out_item, out_amt) in &r.out_items { add_slot(&mut m.out_buffer, out_item, out_amt); }
+                        for &(out_item, out_amt) in &r.out2_items { add_slot(&mut m.out2_buffer, out_item, out_amt); }
                         if r.chance_item > 0 && Math::random() < (r.chance_val as f64) {
-                            m.add_out(r.chance_item, 1);
+                            add_slot(&mut m.out_buffer, r.chance_item, 1);
                         }
                     }
                 }
@@ -507,13 +520,112 @@ impl GameState {
         self.active_mut().projectiles.push(Projectile { x, y, vx, vy, life, dmg, color_idx }); 
     }
 
+    pub fn rebuild_power_grids_fast(&mut self, machine_info: &[u32], max_machine_id: usize) -> JsValue {
+        let mut machine_types = vec![0u8; max_machine_id];
+        for chunk in machine_info.chunks_exact(6) {
+            let m_id = chunk[0] as usize;
+            if m_id < max_machine_id {
+                machine_types[m_id] = chunk[5] as u8;
+            }
+        }
+
+        let mut grids = Vec::new();
+        let aw = self.active_mut();
+        let ticket = aw.next_visit_ticket();
+
+        for chunk in machine_info.chunks_exact(6) {
+            let mx = chunk[1] as i32;
+            let my = chunk[2] as i32;
+            let mw = chunk[3] as i32;
+            let mh = chunk[4] as i32;
+
+            // Check the 4 outer edges of the machine's bounding box for unvisited wires
+            let mut try_seed = |nx: i32, ny: i32| {
+                if nx < 0 || nx >= WORLD_SIZE as i32 || ny < 0 || ny >= WORLD_SIZE as i32 { return; }
+                let seed_idx = (ny as usize) * WORLD_SIZE + (nx as usize);
+                if aw.scratch_visited[seed_idx] == ticket { return; }
+
+                let is_plasma = aw.plasmatic_map[seed_idx] > 0;
+                let is_sicu = aw.sicu_map[seed_idx] > 0;
+                let is_hyper = aw.hyper_wire_map[seed_idx] > 0;
+                if aw.wire_map[seed_idx] == 0 && !is_hyper && !is_sicu && !is_plasma { return; }
+
+                let net_type = if is_plasma { 3 } else if is_sicu { 2 } else if is_hyper { 1 } else { 0 };
+
+                aw.scratch_generators.clear();
+                aw.scratch_consumers.clear();
+                aw.scratch_storage.clear();
+                aw.scratch_queue.clear();
+                aw.scratch_queue.push(seed_idx);
+                aw.scratch_visited[seed_idx] = ticket;
+                let mut visited_machines = HashSet::new();
+
+                while let Some(curr) = aw.scratch_queue.pop() {
+                    let cx = (curr % WORLD_SIZE) as i32;
+                    let cy = (curr / WORLD_SIZE) as i32;
+                    for (dx, dy) in &[(1,0), (-1,0), (0,1), (0,-1)] {
+                        let wx = cx + dx;
+                        let wy = cy + dy;
+                        if wx < 0 || wx >= WORLD_SIZE as i32 || wy < 0 || wy >= WORLD_SIZE as i32 { continue; }
+                        let nidx = (wy as usize) * WORLD_SIZE + (wx as usize);
+
+                        let has_wire = match net_type {
+                            3 => aw.plasmatic_map[nidx] > 0,
+                            2 => aw.sicu_map[nidx] > 0,
+                            1 => aw.hyper_wire_map[nidx] > 0,
+                            _ => aw.wire_map[nidx] > 0,
+                        };
+
+                        if has_wire && aw.scratch_visited[nidx] != ticket {
+                            aw.scratch_visited[nidx] = ticket;
+                            aw.scratch_queue.push(nidx);
+                        }
+                        if aw.world_map[nidx] >= 50000 {
+                            let m_id = (aw.world_map[nidx] - 50000) as usize;
+                            if m_id < machine_types.len() && visited_machines.insert(m_id) {
+                                match machine_types[m_id] {
+                                    1 => aw.scratch_generators.push(m_id),
+                                    2 => aw.scratch_consumers.push(m_id),
+                                    3 => aw.scratch_storage.push(m_id),
+                                    4 => {
+                                        if net_type == 2 { aw.scratch_consumers.push(m_id); }
+                                        else if net_type == 1 || net_type == 3 { aw.scratch_generators.push(m_id); }
+                                    },
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if !aw.scratch_generators.is_empty() || !aw.scratch_consumers.is_empty() || !aw.scratch_storage.is_empty() {
+                    grids.push(PowerGridResult {
+                        net_type,
+                        generators: std::mem::take(&mut aw.scratch_generators),
+                        consumers: std::mem::take(&mut aw.scratch_consumers),
+                        storage: std::mem::take(&mut aw.scratch_storage),
+                    });
+                }
+            };
+
+            for tx in mx..(mx + mw) {
+                try_seed(tx, my - 1);
+                try_seed(tx, my + mh);
+            }
+            for ty in my..(my + mh) {
+                try_seed(mx - 1, ty);
+                try_seed(mx + mw, ty);
+            }
+        }
+        serde_wasm_bindgen::to_value(&grids).unwrap()
+    }
+
     pub fn rebuild_power_grids(&mut self, machine_types: &[u8]) -> JsValue {
         let mut grids = Vec::new();
-        let mut visited = vec![false; MAP_LEN];
         let aw = self.active_mut();
+        let ticket = aw.next_visit_ticket();
 
         for i in 0..MAP_LEN {
-            if visited[i] { continue; }
+            if aw.scratch_visited[i] == ticket { continue; }
             let is_hyper = aw.hyper_wire_map[i] > 0;
             let is_sicu = aw.sicu_map[i] > 0;
             let is_plasma = aw.plasmatic_map[i] > 0;
@@ -527,7 +639,7 @@ impl GameState {
             aw.scratch_storage.clear();
             aw.scratch_queue.clear();
             aw.scratch_queue.push(i);
-            visited[i] = true;
+            aw.scratch_visited[i] = ticket;
             let mut visited_machines = HashSet::new();
 
             while let Some(curr) = aw.scratch_queue.pop() {
@@ -544,7 +656,10 @@ impl GameState {
                         _ => aw.wire_map[nidx] > 0 
                     };
                     
-                    if has_wire && !visited[nidx] { visited[nidx] = true; aw.scratch_queue.push(nidx); }
+                    if has_wire && aw.scratch_visited[nidx] != ticket {
+                        aw.scratch_visited[nidx] = ticket;
+                        aw.scratch_queue.push(nidx);
+                    }
                     if aw.world_map[nidx] >= 50000 {
                         let m_id = (aw.world_map[nidx] - 50000) as usize;
                         if m_id < machine_types.len() && visited_machines.insert(m_id) {
@@ -574,18 +689,18 @@ impl GameState {
         serde_wasm_bindgen::to_value(&grids).unwrap()
     }
 
-    pub fn rebuild_data_grids(&mut self, js_machines: JsValue) -> JsValue {
+    fn rebuild_cable_grids(&mut self, js_machines: JsValue, use_analog: bool) -> JsValue {
         let machines: Vec<MachineDataInfo> = serde_wasm_bindgen::from_value(js_machines)
             .unwrap_or_default();
         let mut grids = Vec::new();
-        let mut visited_tiles = vec![false; MAP_LEN];
         let mut visited_machines = HashSet::new();
-        let mut m_map = HashMap::new();
+        let mut m_map = HashMap::with_capacity(machines.len());
         for m in &machines {
             m_map.insert(m.id, m);
         }
 
         let aw = self.active_mut();
+        let ticket = aw.next_visit_ticket();
 
         for m in &machines {
             if visited_machines.contains(&m.id) {
@@ -603,11 +718,9 @@ impl GameState {
             while let Some(m_id) = aw.scratch_m_queue.pop() {
                 aw.scratch_grid_machines.push(m_id);
                 if let Some(cur) = m_map.get(&m_id) {
-                    if cur.m_type == 10 { // CDH m_type
-                        has_cdh = true;
-                    }
-                    if cur.m_type == 11 { // Radar m_type
-                        has_radar = true;
+                    if !use_analog {
+                        if cur.m_type == 10 { has_cdh = true; }
+                        if cur.m_type == 11 { has_radar = true; }
                     }
 
                     // Check all adjacent tiles of the machine for cables
@@ -620,8 +733,9 @@ impl GameState {
                                 let ny = ty as i32 + dy;
                                 if nx >= 0 && nx < WORLD_SIZE as i32 && ny >= 0 && ny < WORLD_SIZE as i32 {
                                     let n_idx = (ny as usize) * WORLD_SIZE + (nx as usize);
-                                    if aw.quartz_map[n_idx] > 0 && !visited_tiles[n_idx] {
-                                        visited_tiles[n_idx] = true;
+                                    let has_cable = if use_analog { aw.analog_map[n_idx] > 0 } else { aw.quartz_map[n_idx] > 0 };
+                                    if has_cable && aw.scratch_visited[n_idx] != ticket {
+                                        aw.scratch_visited[n_idx] = ticket;
                                         aw.scratch_cable_queue.push(n_idx);
                                     }
                                 }
@@ -641,9 +755,10 @@ impl GameState {
                             continue;
                         }
                         let n_idx = (ny as usize) * WORLD_SIZE + (nx as usize);
+                        let has_cable = if use_analog { aw.analog_map[n_idx] > 0 } else { aw.quartz_map[n_idx] > 0 };
 
-                        if aw.quartz_map[n_idx] > 0 && !visited_tiles[n_idx] {
-                            visited_tiles[n_idx] = true;
+                        if has_cable && aw.scratch_visited[n_idx] != ticket {
+                            aw.scratch_visited[n_idx] = ticket;
                             aw.scratch_cable_queue.push(n_idx);
                         }
 
@@ -668,70 +783,12 @@ impl GameState {
         serde_wasm_bindgen::to_value(&grids).unwrap()
     }
 
+    pub fn rebuild_data_grids(&mut self, js_machines: JsValue) -> JsValue {
+        self.rebuild_cable_grids(js_machines, false)
+    }
+
     pub fn rebuild_analog_grids(&mut self, js_machines: JsValue) -> JsValue {
-        let machines: Vec<MachineDataInfo> = serde_wasm_bindgen::from_value(js_machines)
-            .unwrap_or_default();
-        let mut grids = Vec::new();
-        let mut visited_tiles = vec![false; MAP_LEN];
-        let mut visited_machines = HashSet::new();
-        let mut m_map = HashMap::new();
-        for m in &machines { m_map.insert(m.id, m); }
-
-        let aw = self.active_mut();
-
-        for m in &machines {
-            if visited_machines.contains(&m.id) { continue; }
-            aw.scratch_grid_machines.clear();
-            aw.scratch_m_queue.clear();
-            aw.scratch_cable_queue.clear();
-            aw.scratch_m_queue.push(m.id);
-            visited_machines.insert(m.id);
-
-            while let Some(m_id) = aw.scratch_m_queue.pop() {
-                aw.scratch_grid_machines.push(m_id);
-                if let Some(cur) = m_map.get(&m_id) {
-                    for my in 0..cur.h {
-                        for mx in 0..cur.w {
-                            let tx = cur.x + mx; let ty = cur.y + my;
-                            for (dx, dy) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                                let nx = tx as i32 + dx; let ny = ty as i32 + dy;
-                                if nx >= 0 && nx < WORLD_SIZE as i32 && ny >= 0 && ny < WORLD_SIZE as i32 {
-                                    let n_idx = (ny as usize) * WORLD_SIZE + (nx as usize);
-                                    if aw.analog_map[n_idx] > 0 && !visited_tiles[n_idx] {
-                                        visited_tiles[n_idx] = true;
-                                        aw.scratch_cable_queue.push(n_idx);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                while let Some(c_idx) = aw.scratch_cable_queue.pop() {
-                    let cx = (c_idx % WORLD_SIZE) as i32; let cy = (c_idx / WORLD_SIZE) as i32;
-                    for (dx, dy) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                        let nx = cx + dx; let ny = cy + dy;
-                        if nx < 0 || nx >= WORLD_SIZE as i32 || ny < 0 || ny >= WORLD_SIZE as i32 { continue; }
-                        let n_idx = (ny as usize) * WORLD_SIZE + (nx as usize);
-                        if aw.analog_map[n_idx] > 0 && !visited_tiles[n_idx] {
-                            visited_tiles[n_idx] = true;
-                            aw.scratch_cable_queue.push(n_idx);
-                        }
-                        let tile_id = aw.world_map[n_idx];
-                        if tile_id >= 50000 {
-                            let hit_id = (tile_id - 50000) as usize;
-                            if m_map.contains_key(&hit_id) && visited_machines.insert(hit_id) {
-                                aw.scratch_m_queue.push(hit_id);
-                            }
-                        }
-                    }
-                }
-            }
-            if !aw.scratch_grid_machines.is_empty() {
-                grids.push(DataGridResult { machines: std::mem::take(&mut aw.scratch_grid_machines), has_radar: false, has_cdh: false });
-            }
-        }
-        serde_wasm_bindgen::to_value(&grids).unwrap()
+        self.rebuild_cable_grids(js_machines, true)
     }
 
     pub fn is_belt_tile_open(&self, x: f32, y: f32) -> bool {
@@ -743,7 +800,7 @@ impl GameState {
     pub fn register_route(&mut self, flat_path: &[u16]) -> usize {
         let mut path = Vec::with_capacity(flat_path.len() / 2);
         for i in (0..flat_path.len()).step_by(2) { path.push((flat_path[i], flat_path[i+1])); }
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         let id = aw.routes.len();
         aw.routes.push(Route { path });
         id
@@ -751,14 +808,14 @@ impl GameState {
 
     pub fn clear_belts(&mut self) { self.active_mut().belt_items.clear(); self.active_mut().routes.clear(); }
     pub fn clear_belt_items(&mut self) {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         aw.belt_items.clear();
         aw.routes.clear();
         aw.belt_render_buffer.clear();
         aw.belt_finished_buffer.clear();
     }
     pub fn spawn_belt_item(&mut self, item_id: u16, amount: u16, route_id: usize, route_idx: usize) {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         if let Some(route) = aw.routes.get(route_id) {
             if route_idx < route.path.len() {
                 let tile = route.path[route_idx];
@@ -768,7 +825,7 @@ impl GameState {
     }
 
     pub fn update_belts(&mut self, should_tick: bool) {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         aw.belt_finished_buffer.clear();
         aw.belt_render_buffer.clear();
 
@@ -846,7 +903,7 @@ impl GameState {
     }
 
     pub fn remove_belt_item_at(&mut self, route_id: usize, route_idx: usize) -> bool {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         if let Some(pos) = aw.belt_items.iter().position(|i| i.route_id == route_id && i.route_idx == route_idx) {
             aw.belt_items.remove(pos);
             return true;
@@ -868,7 +925,7 @@ impl GameState {
     }
 
     pub fn update_combat_multiplayer(&mut self, dt: f32, flat_players: &[f32], is_creative: bool) -> Vec<f32> {
-        let mut aw = self.active_mut();
+        let aw = self.active_mut();
         aw.combat_render_buffer.clear(); 
 
         let mut updated_hps = Vec::new();
@@ -948,63 +1005,32 @@ impl GameState {
     }
 }
 
-use std::fmt::Write;
-
-#[wasm_bindgen]
-pub fn rle_encode_u16(arr: &[u16]) -> String {
+fn rle_encode<T: Copy + Eq + std::fmt::Display>(arr: &[T]) -> String {
     if arr.is_empty() { return String::new(); }
     let mut res = String::with_capacity(arr.len() / 10);
     let mut current = arr[0];
-    let mut count = 1;
+    let mut count = 1usize;
     for &val in arr.iter().skip(1) {
-        if val == current { count += 1; }
-        else {
-            res.push_str(&current.to_string());
-            res.push(':');
-            res.push_str(&count.to_string());
-            res.push(',');
+        if val == current {
+            count += 1;
+        } else {
+            let _ = write!(res, "{}:{},", current, count);
             current = val;
             count = 1;
         }
     }
-    res.push_str(&current.to_string());
-    res.push(':');
-    res.push_str(&count.to_string());
+    let _ = write!(res, "{}:{}", current, count);
     res
 }
 
-#[wasm_bindgen]
-pub fn rle_encode_u8(arr: &[u8]) -> String {
-    if arr.is_empty() { return String::new(); }
-    let mut res = String::with_capacity(arr.len() / 10);
-    let mut current = arr[0];
-    let mut count = 1;
-    for &val in arr.iter().skip(1) {
-        if val == current { count += 1; }
-        else {
-            res.push_str(&current.to_string());
-            res.push(':');
-            res.push_str(&count.to_string());
-            res.push(',');
-            current = val;
-            count = 1;
-        }
-    }
-    res.push_str(&current.to_string());
-    res.push(':');
-    res.push_str(&count.to_string());
-    res
-}
-
-#[wasm_bindgen]
-pub fn rle_decode_u16(s: &str, size: usize) -> Vec<u16> {
-    let mut out = vec![0; size];
+fn rle_decode<T: Copy + Default + std::str::FromStr>(s: &str, size: usize) -> Vec<T> {
+    let mut out = vec![T::default(); size];
     let mut idx = 0;
     for part in s.split(',') {
         if let Some(colon_idx) = part.find(':') {
-            if let (Ok(val), Ok(count)) = (part[..colon_idx].parse::<u16>(), part[colon_idx+1..].parse::<usize>()) {
+            if let (Ok(val), Ok(count)) = (part[..colon_idx].parse::<T>(), part[colon_idx + 1..].parse::<usize>()) {
                 if idx + count <= size {
-                    out[idx..idx+count].fill(val);
+                    out[idx..idx + count].fill(val);
                     idx += count;
                 }
             }
@@ -1014,18 +1040,13 @@ pub fn rle_decode_u16(s: &str, size: usize) -> Vec<u16> {
 }
 
 #[wasm_bindgen]
-pub fn rle_decode_u8(s: &str, size: usize) -> Vec<u8> {
-    let mut out = vec![0; size];
-    let mut idx = 0;
-    for part in s.split(',') {
-        if let Some(colon_idx) = part.find(':') {
-            if let (Ok(val), Ok(count)) = (part[..colon_idx].parse::<u8>(), part[colon_idx+1..].parse::<usize>()) {
-                if idx + count <= size {
-                    out[idx..idx+count].fill(val);
-                    idx += count;
-                }
-            }
-        }
-    }
-    out
-}
+pub fn rle_encode_u16(arr: &[u16]) -> String { rle_encode(arr) }
+
+#[wasm_bindgen]
+pub fn rle_encode_u8(arr: &[u8]) -> String { rle_encode(arr) }
+
+#[wasm_bindgen]
+pub fn rle_decode_u16(s: &str, size: usize) -> Vec<u16> { rle_decode(s, size) }
+
+#[wasm_bindgen]
+pub fn rle_decode_u8(s: &str, size: usize) -> Vec<u8> { rle_decode(s, size) }
